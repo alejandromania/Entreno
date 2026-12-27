@@ -28,6 +28,22 @@ async function initDb() {
       actualizado_en TEXT NOT NULL
     )
   `);
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS garmin_actividades (
+      id TEXT PRIMARY KEY,
+      fecha TEXT NOT NULL,
+      tipo TEXT NOT NULL,
+      min REAL NOT NULL,
+      km REAL NOT NULL,
+      nombre TEXT
+    )
+  `);
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS garmin_meta (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      sincronizado_en TEXT NOT NULL
+    )
+  `);
 }
 
 const app = express();
@@ -74,6 +90,113 @@ app.put("/api/state", requireAuth, async (req, res) => {
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: "error guardando el estado" });
+  }
+});
+
+// --- Garmin Connect (API personal de Garmin, solo lectura) ---
+// La clave se guarda SOLO como variable de entorno en Render: GARMIN_PERSONAL_API_KEY
+const GARMIN_KEY = process.env.GARMIN_PERSONAL_API_KEY || "";
+const GARMIN_BASE = "https://personal.connectapi.garmin.com";
+
+async function garminToken() {
+  const r = await fetch(
+    GARMIN_BASE + "/personalapitoken-service/personal-api/personal-api-key/token",
+    { method: "POST", headers: { Authorization: "ApiKey " + GARMIN_KEY } }
+  );
+  if (!r.ok) throw new Error("Garmin rechazó la clave (HTTP " + r.status + ")");
+  const txt = (await r.text()).trim();
+  try {
+    const j = JSON.parse(txt);
+    if (typeof j === "string") return j;
+    return j.access_token || j.token || j.accessToken || txt;
+  } catch (_) {
+    return txt.replace(/^"|"$/g, "");
+  }
+}
+
+// Tipos de Garmin -> tipos de la app. Lo que no esté aquí (fuerza, yoga, caminar...) se ignora.
+function tipoApp(k) {
+  k = String(k || "").toLowerCase();
+  if (k.includes("running") || k === "virtual_run") return "Correr";
+  if (k.includes("cycling") || k.includes("biking") || k === "e_bike_fitness") return "Bici";
+  if (k.includes("elliptical")) return "Elíptica";
+  return null;
+}
+
+async function garminPedir(token, inicio, n) {
+  const r = await fetch(
+    GARMIN_BASE + "/activitylist-service/activities/search/activities?start=" + inicio + "&limit=" + n,
+    { headers: { Authorization: "Bearer " + token } }
+  );
+  if (!r.ok) throw new Error("Garmin no dio las actividades (HTTP " + r.status + ")");
+  const j = await r.json();
+  return Array.isArray(j) ? j : j.activityList || j.activities || [];
+}
+
+async function garminSincronizar(limite) {
+  const token = await garminToken();
+  const actividades = [];
+  for (let inicio = 0; inicio < limite; inicio += 100) {
+    const lote = await garminPedir(token, inicio, Math.min(100, limite - inicio));
+    actividades.push(...lote);
+    if (lote.length < Math.min(100, limite - inicio)) break;
+  }
+  let guardadas = 0;
+  for (const a of actividades) {
+    const tipo = tipoApp(a.activityType && a.activityType.typeKey);
+    if (!tipo || a.activityId == null) continue;
+    const inicio = String(a.startTimeLocal || "").replace(" ", "T");
+    if (inicio.length < 10) continue;
+    const min = Math.round((Number(a.duration) || 0) / 60);
+    const km = Math.round(((Number(a.distance) || 0) / 1000) * 100) / 100;
+    if (!min && !km) continue;
+    await db.execute({
+      sql: `INSERT INTO garmin_actividades (id, fecha, tipo, min, km, nombre) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET fecha = excluded.fecha, tipo = excluded.tipo,
+              min = excluded.min, km = excluded.km, nombre = excluded.nombre`,
+      args: ["g" + a.activityId, inicio, tipo, min, km, a.activityName || null],
+    });
+    guardadas++;
+  }
+  const ahora = new Date().toISOString();
+  await db.execute({
+    sql: `INSERT INTO garmin_meta (id, sincronizado_en) VALUES (1, ?)
+          ON CONFLICT(id) DO UPDATE SET sincronizado_en = excluded.sincronizado_en`,
+    args: [ahora],
+  });
+  return { vistas: actividades.length, guardadas, sincronizado_en: ahora };
+}
+
+app.get("/api/garmin", requireAuth, async (req, res) => {
+  try {
+    const a = await db.execute("SELECT id, fecha, tipo, min, km, nombre FROM garmin_actividades ORDER BY fecha");
+    const m = await db.execute("SELECT sincronizado_en FROM garmin_meta WHERE id = 1");
+    res.json({
+      configurado: !!GARMIN_KEY,
+      sincronizado_en: m.rows.length ? m.rows[0].sincronizado_en : null,
+      actividades: a.rows.map((r) => ({
+        id: r.id, fecha: r.fecha, tipo: r.tipo, min: Number(r.min), km: Number(r.km), nombre: r.nombre,
+      })),
+    });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "error leyendo Garmin" });
+  }
+});
+
+app.post("/api/garmin/sync", requireAuth, async (req, res) => {
+  if (!GARMIN_KEY) return res.status(400).json({ error: "falta GARMIN_PERSONAL_API_KEY en el servidor" });
+  try {
+    // La primera vez (tabla vacía) trae el historial; después solo lo reciente.
+    const n = await db.execute("SELECT COUNT(*) AS n FROM garmin_actividades");
+    const vacia = Number(n.rows[0].n) === 0;
+    const pedido = parseInt(req.query.limit, 10);
+    const limite = Math.min(Math.max(pedido || (vacia ? 400 : 40), 1), 1000);
+    const r = await garminSincronizar(limite);
+    res.json(Object.assign({ ok: true }, r));
+  } catch (e) {
+    console.error("[garmin]", e.message);
+    res.status(502).json({ ok: false, error: e.message });
   }
 });
 
