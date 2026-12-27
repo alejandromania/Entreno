@@ -99,6 +99,7 @@ svg.graf,svg.gp{width:100%;height:auto;display:block}
   <div class="sesbar" id="sesbar"></div>
 </header>
 <div id="vista"></div>
+<input type="file" id="fotoInput" accept="image/*" multiple hidden>
 <div id="modal"><div class="hoja" id="hoja"></div></div>
 <nav id="nav"></nav>
 <div id="login">
@@ -489,7 +490,7 @@ function normRecords(arr){
    ===================================================================== */
 const CLAVE="entreno:v6", CLAVE_PW="entreno:pw", CLAVE_G="entreno:garmin";
 let S={tab:"semana",subtab:"records",metrica:"peso",dias:4,inicioBloque:null,
-       sesiones:[],pesos:[],records:[],personalizados:[],cardios:[],pesosImportados:false,verPesos:false,garmin:[],garminOk:null,garminSync:null,garminBusy:false,garminMsg:"",rangoPeso:"todo",cardioMes:SEMILLA_CARDIO_MES.map(x=>Object.assign({},x)),pm:"sem",cardioEd:null,punto:null,editando:null,borrador:null,aviso:"",cambiando:null,
+       sesiones:[],pesos:[],records:[],personalizados:[],cardios:[],pesosImportados:false,verPesos:false,pvista:"medidas",fsub:"linea",fotos:[],fotosCargadas:false,fotosMsg:"",fotoSel:null,fotoImg:{},fcomp:{a:null,b:null,modo:"lado",pos:50},fotoCola:null,garmin:[],garminOk:null,garminSync:null,garminBusy:false,garminMsg:"",rangoPeso:"todo",cardioMes:SEMILLA_CARDIO_MES.map(x=>Object.assign({},x)),pm:"sem",cardioEd:null,punto:null,editando:null,borrador:null,aviso:"",cambiando:null,
        sincEstado:"pendiente",sincFecha:null,pt:"const",pgrupo:"todos",phueco:null,psel:{}};
 function cargar(){
   let rec=null;
@@ -603,7 +604,11 @@ async function cargarGarmin(){
   }catch(e){}
   try{
     const j=await leerGarmin();
-    if(j.configurado&&(!j.sincronizado_en||Date.now()-new Date(j.sincronizado_en).getTime()>6*36e5)) await sincGarmin();
+    const ult=+localStorage.getItem(CLAVE_G+":intento")||0;
+    if(j.configurado&&Date.now()-ult>30*6e4&&(!j.sincronizado_en||Date.now()-new Date(j.sincronizado_en).getTime()>6*36e5)){
+      try{ localStorage.setItem(CLAVE_G+":intento",String(Date.now())); }catch(e){}
+      await sincGarmin();
+    }
     refrescarProgreso();
   }catch(e){}
 }
@@ -788,6 +793,12 @@ function grafica(campo){
     '<p class="mono" style="font-size:10px;color:var(--tenue);margin-top:4px">Toca la gráfica para ver el valor de cada día.</p>';
 }
 function vistaPeso(){
+  const sw='<div class="sub" style="margin-bottom:6px">'+
+    '<button class="subb'+(S.pvista==="medidas"?" on":"")+'" data-a="pvista" data-v="medidas">Medidas</button>'+
+    '<button class="subb'+(S.pvista==="fisico"?" on":"")+'" data-a="pvista" data-v="fisico">Físico</button></div>';
+  return sw+(S.pvista==="fisico"?vistaFisico():vistaMedidas());
+}
+function vistaMedidas(){
   const ed=S.editando;
   let h='<p class="eyebrow">'+(ed?"EDITAR REGISTRO":"NUEVO REGISTRO")+'</p><div class="tarjeta" style="margin-top:10px">'+
     '<div class="campo" style="margin-bottom:10px"><label>Fecha</label>'+
@@ -819,6 +830,196 @@ function vistaPeso(){
   h+="</div>";
   if(ordenTodo.length>15) h+='<button class="btn sec" style="margin-top:10px" data-a="verPesos">'+(S.verPesos?"Ver solo los últimos 15":"Ver todos ("+ordenTodo.length+")")+'</button>';
   return h;
+}
+
+
+/* =====================================================================
+   FÍSICO (fotos, una por mes)
+   ===================================================================== */
+function medidaCerca(campo,fecha){
+  const t0=new Date(fecha+"T12:00").getTime(); let best=null, bd=Infinity;
+  for(const r of S.pesos){
+    if(r[campo]===""||r[campo]==null||isNaN(+r[campo])) continue;
+    const d=Math.abs(new Date(r.fecha+"T12:00").getTime()-t0);
+    if(d<bd){ bd=d; best=+r[campo]; }
+  }
+  return bd<=31*864e5?best:null;
+}
+function medidasFoto(f){
+  const p=medidaCerca("peso",f.fecha), g=medidaCerca("grasa",f.fecha);
+  return (p!=null?num1(p)+" kg":"sin peso")+(g!=null?" · "+num1(g)+" % grasa":"");
+}
+const mesFoto=f=>fMes(new Date(+f.mes.slice(0,4),+f.mes.slice(5,7)-1,1).getTime());
+const fechaLarga=iso=>new Date(iso+"T12:00").toLocaleDateString("es-ES",{day:"numeric",month:"long",year:"numeric"});
+const fotoPorId=id=>S.fotos.find(f=>f.id===id);
+const srcFoto=f=>S.fotoImg[f.id]||f.mini;
+
+async function cargarFotos(){
+  try{
+    const r=await apiFetch("/api/fotos"); if(!r.ok) throw new Error("http "+r.status);
+    const j=await r.json();
+    S.fotos=(j.fotos||[]).sort((a,b)=>a.mes.localeCompare(b.mes));
+    S.fotosCargadas=true; S.fotosMsg="";
+    if(!S.fotoSel||!fotoPorId(S.fotoSel)) S.fotoSel=S.fotos.length?S.fotos[S.fotos.length-1].id:null;
+  }catch(e){ S.fotosMsg="No se pudieron cargar las fotos (¿sin conexión?)."; }
+  if(S.tab==="peso"&&S.pvista==="fisico") render();
+  pedirFotosVisibles();
+}
+function pedirFotosVisibles(){
+  const ids=S.fsub==="linea"?[S.fotoSel]:[S.fcomp.a,S.fcomp.b];
+  ids.filter(Boolean).forEach(pedirImg);
+}
+async function pedirImg(id){
+  if(!id||S.fotoImg[id]||!fotoPorId(id)) return;
+  try{
+    const r=await apiFetch("/api/fotos/"+id); if(!r.ok) return;
+    const j=await r.json(); S.fotoImg[id]=j.img;
+    if(S.tab==="peso"&&S.pvista==="fisico"&&!S.fotoCola) render();
+  }catch(e){}
+}
+function compInicial(){
+  const n=S.fotos.length;
+  if(!fotoPorId(S.fcomp.a)) S.fcomp.a=n?S.fotos[0].id:null;
+  if(!fotoPorId(S.fcomp.b)) S.fcomp.b=n?S.fotos[n-1].id:null;
+}
+function vistaFisico(){
+  let h='<div class="sub" style="margin-top:8px">'+
+    '<button class="subb'+(S.fsub==="linea"?" on":"")+'" data-a="fsub" data-v="linea">Línea de tiempo</button>'+
+    '<button class="subb'+(S.fsub==="comparar"?" on":"")+'" data-a="fsub" data-v="comparar">Comparar</button></div>'+
+    '<button class="btn" data-a="fotoElegir">Añadir fotos</button>';
+  if(S.fotosMsg) h+='<p class="mono" style="font-size:11px;color:var(--tenue);margin-top:10px">'+esc(S.fotosMsg)+'</p>';
+  if(!S.fotos.length){
+    return h+'<div class="vacio">'+(S.fotosCargadas?"Aún no hay fotos. Añade la primera para empezar la línea de tiempo.":"Cargando…")+'</div>';
+  }
+  return h+(S.fsub==="linea"?fisicoLinea():fisicoComparar());
+}
+function fisicoLinea(){
+  const sel=fotoPorId(S.fotoSel)||S.fotos[S.fotos.length-1];
+  let h='<p class="eyebrow" style="margin-top:18px">LÍNEA DE TIEMPO</p>'+
+    '<div style="display:flex;gap:8px;overflow-x:auto;padding:10px 0 8px;margin-top:4px">';
+  for(const f of S.fotos){
+    const on=f.id===sel.id;
+    h+='<button data-a="fotoSel" data-v="'+f.id+'" style="flex:0 0 auto;background:none;border:0;padding:0;text-align:center">'+
+      '<img src="'+f.mini+'" alt="" style="display:block;width:70px;height:94px;object-fit:cover;border-radius:2px;border:2px solid '+(on?'var(--rojo)':'var(--linea)')+'">'+
+      '<span class="mono" style="font-size:10px;color:'+(on?'var(--texto)':'var(--tenue)')+'">'+esc(mesFoto(f))+'</span></button>';
+  }
+  h+='</div><div class="tarjeta" style="padding:10px">'+
+    '<img src="'+srcFoto(sel)+'" alt="Foto de '+esc(mesFoto(sel))+'" style="display:block;width:100%;border-radius:2px;'+(S.fotoImg[sel.id]?'':'filter:blur(2px)')+'">'+
+    '<div class="disp" style="font-size:16px;font-weight:600;margin-top:12px">'+esc(fechaLarga(sel.fecha))+'</div>'+
+    '<div class="mono" style="font-size:12px;color:var(--tenue);margin-top:5px">'+esc(medidasFoto(sel))+'</div>';
+  const pri=S.fotos[0];
+  if(pri&&pri.id!==sel.id){
+    const p0=medidaCerca("peso",pri.fecha), p1=medidaCerca("peso",sel.fecha);
+    h+='<div class="mono" style="font-size:11px;color:var(--tenue);margin-top:5px">'+(p0!=null&&p1!=null?(p1-p0>0?"+":"")+num1(p1-p0)+' kg desde la primera foto ('+esc(mesFoto(pri))+')':'Primera foto: '+esc(mesFoto(pri)))+'</div>'+
+      '<button class="btn sec" style="margin-top:12px" data-a="fcDesde" data-v="'+sel.id+'">Comparar con la primera</button>';
+  }
+  return h+'<button class="btn sec" style="margin-top:8px" data-a="fotoBorrar" data-v="'+sel.id+'">Borrar esta foto</button></div>';
+}
+function opcionesFotos(sel){
+  return S.fotos.map(f=>'<option value="'+f.id+'"'+(f.id===sel?" selected":"")+'>'+esc(mesFoto(f))+'</option>').join("");
+}
+function fisicoComparar(){
+  compInicial();
+  const A=fotoPorId(S.fcomp.a), B=fotoPorId(S.fcomp.b);
+  if(S.fotos.length<2) return '<div class="vacio">Necesitas al menos dos fotos para comparar.</div>';
+  pedirImg(A.id); pedirImg(B.id);
+  let h='<p class="eyebrow" style="margin-top:18px">COMPARAR</p>'+
+    '<div style="display:flex;gap:10px;margin-top:10px">'+
+    '<div class="campo" style="flex:1"><label>Antes</label><select data-fc="a">'+opcionesFotos(A.id)+'</select></div>'+
+    '<div class="campo" style="flex:1"><label>Después</label><select data-fc="b">'+opcionesFotos(B.id)+'</select></div></div>'+
+    '<div class="sub" style="margin-top:12px">'+
+    '<button class="subb'+(S.fcomp.modo==="lado"?" on":"")+'" data-a="fcModo" data-v="lado">Lado a lado</button>'+
+    '<button class="subb'+(S.fcomp.modo==="desliza"?" on":"")+'" data-a="fcModo" data-v="desliza">Deslizar</button></div>';
+  const bl=f=>S.fotoImg[f.id]?'':'filter:blur(2px);';
+  if(S.fcomp.modo==="lado"){
+    h+='<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'+
+      [A,B].map(f=>'<div><img src="'+srcFoto(f)+'" alt="" style="display:block;width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:2px;'+bl(f)+'">'+
+        '<div class="mono" style="font-size:11px;margin-top:6px">'+esc(mesFoto(f))+'</div>'+
+        '<div class="mono" style="font-size:10px;color:var(--tenue);margin-top:2px">'+esc(medidasFoto(f))+'</div></div>').join("")+'</div>';
+  }else{
+    h+='<div style="position:relative;aspect-ratio:3/4;overflow:hidden;border-radius:2px;background:var(--sup2)">'+
+      '<img src="'+srcFoto(B)+'" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;'+bl(B)+'">'+
+      '<img id="fcTop" src="'+srcFoto(A)+'" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;clip-path:inset(0 '+(100-S.fcomp.pos)+'% 0 0);'+bl(A)+'">'+
+      '<span class="mono" style="position:absolute;top:8px;left:8px;font-size:10px;background:rgba(0,0,0,.6);padding:3px 6px;border-radius:2px">ANTES · '+esc(mesFoto(A))+'</span>'+
+      '<span class="mono" style="position:absolute;top:8px;right:8px;font-size:10px;background:rgba(0,0,0,.6);padding:3px 6px;border-radius:2px">DESPUÉS · '+esc(mesFoto(B))+'</span></div>'+
+      '<input type="range" min="0" max="100" value="'+S.fcomp.pos+'" data-fc="pos" style="width:100%;margin-top:12px">';
+  }
+  const pa=medidaCerca("peso",A.fecha), pb=medidaCerca("peso",B.fecha), ga=medidaCerca("grasa",A.fecha), gb=medidaCerca("grasa",B.fecha);
+  const dif=[]; if(pa!=null&&pb!=null) dif.push((pb-pa>0?"+":"")+num1(pb-pa)+" kg"); if(ga!=null&&gb!=null) dif.push((gb-ga>0?"+":"")+num1(gb-ga)+" % grasa");
+  if(dif.length) h+='<p class="mono" style="font-size:12px;color:var(--tenue);margin-top:12px">Diferencia: '+dif.join(" · ")+'</p>';
+  return h;
+}
+async function comprimirFoto(file){
+  let bmp;
+  try{ bmp=await createImageBitmap(file,{imageOrientation:"from-image"}); }
+  catch(e){
+    bmp=await new Promise((ok,ko)=>{ const u=URL.createObjectURL(file), im=new Image();
+      im.onload=()=>{ URL.revokeObjectURL(u); ok(im); }; im.onerror=()=>ko(new Error("no se pudo leer la imagen")); im.src=u; });
+  }
+  const w0=bmp.width||bmp.naturalWidth, h0=bmp.height||bmp.naturalHeight;
+  const red=(max,q)=>{ const k=Math.min(1,max/Math.max(w0,h0)), c=document.createElement("canvas");
+    c.width=Math.max(1,Math.round(w0*k)); c.height=Math.max(1,Math.round(h0*k));
+    c.getContext("2d").drawImage(bmp,0,0,c.width,c.height); return c.toDataURL("image/jpeg",q); };
+  return {img:red(1280,0.82), mini:red(360,0.72)};
+}
+async function prepararFotos(files){
+  files=Array.prototype.slice.call(files||[]); if(!files.length) return;
+  S.fotosMsg="Preparando "+files.length+(files.length>1?" fotos…":" foto…"); render();
+  const cola=[], fallos=[];
+  for(const f of files){
+    try{ const c=await comprimirFoto(f); cola.push({fecha:claveFecha(new Date(f.lastModified||Date.now())),img:c.img,mini:c.mini}); }
+    catch(e){ fallos.push(f.name); }
+  }
+  S.fotosMsg=fallos.length?"No se pudo leer: "+fallos.join(", "):"";
+  if(!cola.length){ render(); return; }
+  cola.sort((a,b)=>a.fecha.localeCompare(b.fecha));
+  S.fotoCola=cola; abrirFotos(); render();
+}
+function abrirFotos(){
+  let h='<p class="eyebrow">AÑADIR FOTOS</p>'+
+    '<p class="mono" style="font-size:11px;color:var(--tenue);margin-top:8px">Una foto por mes. Revisa la fecha de cada una (por defecto, la del archivo). Si ya hay foto de ese mes, se sustituye.</p>';
+  S.fotoCola.forEach((f,i)=>{
+    h+='<div style="display:flex;gap:12px;align-items:center;margin-top:12px">'+
+      '<img src="'+f.mini+'" alt="" style="width:64px;height:86px;object-fit:cover;border-radius:2px">'+
+      '<div class="campo" style="flex:1"><label>Fecha</label><input type="date" data-fd="'+i+'" value="'+esc(f.fecha)+'"></div></div>';
+  });
+  h+='<button class="btn" style="margin-top:16px" data-a="fotosGuardar">Guardar '+(S.fotoCola.length>1?S.fotoCola.length+" fotos":"foto")+'</button>'+
+    '<button class="btn sec" style="margin-top:8px" data-a="cerrarModal">Cancelar</button>';
+  document.getElementById("hoja").innerHTML=h;
+  document.getElementById("modal").classList.add("on");
+}
+async function guardarFotos(){
+  const cola=S.fotoCola; if(!cola) return;
+  const porMes={};
+  for(const f of cola){
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(f.fecha||"")){ S.fotosMsg="Hay una fecha vacía o no válida."; abrirFotos(); return; }
+    porMes[f.fecha.slice(0,7)]=f;
+  }
+  const meses=Object.keys(porMes).sort();
+  S.fotosMsg="Guardando…"; document.getElementById("hoja").innerHTML='<p class="eyebrow">GUARDANDO…</p><p class="mono" style="font-size:12px;margin-top:10px">No cierres la app.</p>'; render();
+  let ok=0, err="";
+  for(const mes of meses){
+    const f=porMes[mes];
+    try{
+      const r=await apiFetch("/api/fotos/"+mes,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({fecha:f.fecha,img:f.img,mini:f.mini})});
+      if(!r.ok){ const j=await r.json().catch(()=>({})); err=(j&&j.error)||("error "+r.status); break; }
+      S.fotos=S.fotos.filter(x=>x.id!==mes).concat([{id:mes,mes:mes,fecha:f.fecha,mini:f.mini}]);
+      S.fotoImg[mes]=f.img; ok++;
+    }catch(e){ err="sin conexión con el servidor"; break; }
+  }
+  S.fotos.sort((a,b)=>a.mes.localeCompare(b.mes));
+  S.fotosCargadas=true; if(ok) S.fotoSel=meses[ok-1];
+  S.fotosMsg=err?(ok+" guardadas; falló: "+err+"."):(ok+(ok>1?" fotos guardadas.":" foto guardada."));
+  cerrarModal(); S.fsub="linea"; render();
+}
+async function borrarFoto(id){
+  if(!fotoPorId(id)||!confirm("¿Borrar la foto de "+mesFoto(fotoPorId(id))+"? No se puede deshacer.")) return;
+  try{
+    const r=await apiFetch("/api/fotos/"+id,{method:"DELETE"}); if(!r.ok) throw new Error();
+    S.fotos=S.fotos.filter(f=>f.id!==id); delete S.fotoImg[id];
+    S.fotoSel=S.fotos.length?S.fotos[S.fotos.length-1].id:null; S.fotosMsg="Foto borrada.";
+  }catch(e){ S.fotosMsg="No se pudo borrar."; }
+  render();
 }
 
 /* =====================================================================
@@ -1128,7 +1329,7 @@ function vistaDatos(){
 /* =====================================================================
    5. RENDER Y ACCIONES
    ===================================================================== */
-const TABS=[["semana","Semana"],["sesion","Sesión"],["marcas","Marcas"],["progreso","Progreso"],["peso","Peso"],["datos","Datos"]];
+const TABS=[["semana","Semana"],["sesion","Sesión"],["marcas","Marcas"],["progreso","Progreso"],["peso","Cuerpo"],["datos","Datos"]];
 function render(){
   cabecera();
   let h=S.aviso?'<div class="tarjeta" style="border-color:var(--ambar)"><span class="mono" style="font-size:12px;color:var(--ambar)">'+esc(S.aviso)+'</span></div>':"";
@@ -1165,7 +1366,7 @@ function abrirModal(i){
   document.getElementById("hoja").innerHTML=h;
   document.getElementById("modal").classList.add("on");
 }
-function cerrarModal(){ S.cambiando=null; S.pendRecords=null; document.getElementById("modal").classList.remove("on"); }
+function cerrarModal(){ S.fotoCola=null; S.cambiando=null; S.pendRecords=null; document.getElementById("modal").classList.remove("on"); }
 function recalcular(i){
   const ej=S.borrador.ejercicios[i], reps=expandir(ej.notacion);
   ej.series=(reps&&ej.hecho)?reps.map(r=>({reps:r,peso:null})):[];
@@ -1380,6 +1581,14 @@ document.addEventListener("click",ev=>{
   }
   else if(a==="aplicarRecords"){ aplicarRecords(); }
   else if(a==="verPesos"){ S.verPesos=!S.verPesos; render(); }
+  else if(a==="pvista"){ S.pvista=v; if(v==="fisico"&&!S.fotosCargadas) cargarFotos(); else if(v==="fisico") pedirFotosVisibles(); render(); }
+  else if(a==="fsub"){ S.fsub=v; render(); pedirFotosVisibles(); }
+  else if(a==="fotoElegir"){ document.getElementById("fotoInput").click(); }
+  else if(a==="fotoSel"){ S.fotoSel=v; render(); pedirImg(v); }
+  else if(a==="fotosGuardar"){ guardarFotos(); }
+  else if(a==="fotoBorrar"){ borrarFoto(v); }
+  else if(a==="fcModo"){ S.fcomp.modo=v; render(); }
+  else if(a==="fcDesde"){ S.fcomp.a=S.fotos[0].id; S.fcomp.b=v; S.fsub="comparar"; render(); pedirFotosVisibles(); }
   else if(a==="nuevoCardio"){ abrirCardio({k:"nuevo"}); }
   else if(a==="sincGarmin"){ S.garminBusy=true; render(); sincGarmin().then(()=>{ S.garminBusy=false; render(); }); }
   else if(a==="nuevoMes"){ abrirCardio({k:"mesnuevo"}); }
@@ -1407,6 +1616,8 @@ document.addEventListener("click",ev=>{
 });
 document.addEventListener("change",ev=>{
   const el0=ev.target;
+  if(el0.id==="fotoInput"){ const fs=el0.files; prepararFotos(fs); try{ el0.value=""; }catch(e){} return; }
+  if(el0.dataset&&(el0.dataset.fc==="a"||el0.dataset.fc==="b")){ S.fcomp[el0.dataset.fc]=el0.value; render(); pedirFotosVisibles(); return; }
   if(el0.dataset&&el0.dataset.prog){ if(el0.dataset.prog==="grupo") S.pgrupo=el0.value; else S.phueco=el0.value; S.psel={}; render(); return; }
   const el=ev.target; if(!el.dataset||!el.dataset.rec) return;
   const r=S.records.find(x=>String(x.id)===el.dataset.id); if(!r) return;
@@ -1417,6 +1628,8 @@ document.addEventListener("change",ev=>{
 });
 document.addEventListener("input",ev=>{
   const el=ev.target;
+  if(el.dataset&&el.dataset.fd!=null&&S.fotoCola){ S.fotoCola[+el.dataset.fd].fecha=el.value; return; }
+  if(el.dataset&&el.dataset.fc==="pos"){ S.fcomp.pos=+el.value; const tp=document.getElementById("fcTop"); if(tp) tp.style.clipPath="inset(0 "+(100-S.fcomp.pos)+"% 0 0)"; return; }
   if(el.dataset&&el.dataset.campo&&S.borrador){
     const i=+el.dataset.i;
     S.borrador.ejercicios[i][el.dataset.campo]=el.value;
