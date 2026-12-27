@@ -39,6 +39,15 @@ async function initDb() {
     )
   `);
   await db.execute(`
+    CREATE TABLE IF NOT EXISTS fotos (
+      id TEXT PRIMARY KEY,
+      mes TEXT NOT NULL,
+      fecha TEXT NOT NULL,
+      img TEXT NOT NULL,
+      mini TEXT NOT NULL
+    )
+  `);
+  await db.execute(`
     CREATE TABLE IF NOT EXISTS garmin_meta (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       sincronizado_en TEXT NOT NULL
@@ -47,6 +56,8 @@ async function initDb() {
 }
 
 const app = express();
+// Las fotos son pesadas: esta ruta admite cuerpos mayores. Va ANTES del límite general.
+app.use("/api/fotos", express.json({ limit: "8mb" }));
 app.use(express.json({ limit: "2mb" }));
 
 // --- Auth muy simple: una única contraseña compartida (app de un solo usuario) ---
@@ -93,25 +104,95 @@ app.put("/api/state", requireAuth, async (req, res) => {
   }
 });
 
+// --- Fotos del físico: una por mes (id = "AAAA-MM"), guardadas como JPEG en base64 ---
+app.get("/api/fotos", requireAuth, async (req, res) => {
+  try {
+    const r = await db.execute("SELECT id, mes, fecha, mini FROM fotos ORDER BY mes");
+    res.json({ fotos: r.rows.map((x) => ({ id: x.id, mes: x.mes, fecha: x.fecha, mini: x.mini })) });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "error leyendo las fotos" });
+  }
+});
+
+app.get("/api/fotos/:id", requireAuth, async (req, res) => {
+  try {
+    const r = await db.execute({ sql: "SELECT img FROM fotos WHERE id = ?", args: [req.params.id] });
+    if (!r.rows.length) return res.status(404).json({ error: "no existe" });
+    res.json({ img: r.rows[0].img });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "error leyendo la foto" });
+  }
+});
+
+app.put("/api/fotos/:id", requireAuth, async (req, res) => {
+  const { fecha, img, mini } = req.body || {};
+  const id = req.params.id;
+  const jpeg = (x, max) => typeof x === "string" && x.startsWith("data:image/jpeg;base64,") && x.length < max;
+  if (!/^\d{4}-\d{2}$/.test(id) || !/^\d{4}-\d{2}-\d{2}$/.test(fecha || "") || fecha.slice(0, 7) !== id)
+    return res.status(400).json({ error: "mes o fecha no válidos" });
+  if (!jpeg(img, 4_000_000) || !jpeg(mini, 300_000))
+    return res.status(400).json({ error: "imagen no válida o demasiado grande" });
+  try {
+    await db.execute({
+      sql: `INSERT INTO fotos (id, mes, fecha, img, mini) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET fecha = excluded.fecha, img = excluded.img, mini = excluded.mini`,
+      args: [id, id, fecha, img, mini],
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "error guardando la foto" });
+  }
+});
+
+app.delete("/api/fotos/:id", requireAuth, async (req, res) => {
+  try {
+    await db.execute({ sql: "DELETE FROM fotos WHERE id = ?", args: [req.params.id] });
+    res.json({ ok: true });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: "error borrando la foto" });
+  }
+});
+
 // --- Garmin Connect (API personal de Garmin, solo lectura) ---
 // La clave se guarda SOLO como variable de entorno en Render: GARMIN_PERSONAL_API_KEY
 const GARMIN_KEY = process.env.GARMIN_PERSONAL_API_KEY || "";
 const GARMIN_BASE = "https://personal.connectapi.garmin.com";
 
+// El token dura 24 h: se reutiliza para no pedir uno nuevo en cada sincronización.
+let tokenCache = { valor: null, hasta: 0 };
+// Si Garmin nos frena (HTTP 429), no se le vuelve a llamar hasta pasado este momento.
+let frenadoHasta = 0;
+
+function errorGarmin(paso, status) {
+  if (status === 429) {
+    frenadoHasta = Date.now() + 15 * 60 * 1000;
+    return new Error("Garmin dice que hay demasiadas peticiones (HTTP 429). Espera unos 15 minutos y vuelve a probar.");
+  }
+  if (status === 401 || status === 403) return new Error("Garmin rechazó la clave (HTTP " + status + "). Revisa GARMIN_PERSONAL_API_KEY en Render.");
+  return new Error("Garmin falló al " + paso + " (HTTP " + status + ")");
+}
+
 async function garminToken() {
+  if (tokenCache.valor && Date.now() < tokenCache.hasta) return tokenCache.valor;
   const r = await fetch(
     GARMIN_BASE + "/personalapitoken-service/personal-api/personal-api-key/token",
     { method: "POST", headers: { Authorization: "ApiKey " + GARMIN_KEY } }
   );
-  if (!r.ok) throw new Error("Garmin rechazó la clave (HTTP " + r.status + ")");
+  if (!r.ok) throw errorGarmin("pedir el token", r.status);
   const txt = (await r.text()).trim();
+  let token;
   try {
     const j = JSON.parse(txt);
-    if (typeof j === "string") return j;
-    return j.access_token || j.token || j.accessToken || txt;
+    token = typeof j === "string" ? j : j.access_token || j.token || j.accessToken || txt;
   } catch (_) {
-    return txt.replace(/^"|"$/g, "");
+    token = txt.replace(/^"|"$/g, "");
   }
+  tokenCache = { valor: token, hasta: Date.now() + 23 * 60 * 60 * 1000 };
+  return token;
 }
 
 // Tipos de Garmin -> tipos de la app. Lo que no esté aquí (fuerza, yoga, caminar...) se ignora.
@@ -128,7 +209,10 @@ async function garminPedir(token, inicio, n) {
     GARMIN_BASE + "/activitylist-service/activities/search/activities?start=" + inicio + "&limit=" + n,
     { headers: { Authorization: "Bearer " + token } }
   );
-  if (!r.ok) throw new Error("Garmin no dio las actividades (HTTP " + r.status + ")");
+  if (!r.ok) {
+    if (r.status === 401) tokenCache = { valor: null, hasta: 0 };
+    throw errorGarmin("pedir las actividades", r.status);
+  }
   const j = await r.json();
   return Array.isArray(j) ? j : j.activityList || j.activities || [];
 }
@@ -186,6 +270,10 @@ app.get("/api/garmin", requireAuth, async (req, res) => {
 
 app.post("/api/garmin/sync", requireAuth, async (req, res) => {
   if (!GARMIN_KEY) return res.status(400).json({ error: "falta GARMIN_PERSONAL_API_KEY en el servidor" });
+  if (Date.now() < frenadoHasta) {
+    const min = Math.ceil((frenadoHasta - Date.now()) / 60000);
+    return res.status(429).json({ ok: false, error: "Garmin nos ha frenado por demasiadas peticiones. Prueba de nuevo en " + min + " min." });
+  }
   try {
     // La primera vez (tabla vacía) trae el historial; después solo lo reciente.
     const n = await db.execute("SELECT COUNT(*) AS n FROM garmin_actividades");
@@ -196,7 +284,7 @@ app.post("/api/garmin/sync", requireAuth, async (req, res) => {
     res.json(Object.assign({ ok: true }, r));
   } catch (e) {
     console.error("[garmin]", e.message);
-    res.status(502).json({ ok: false, error: e.message });
+    res.status(Date.now() < frenadoHasta ? 429 : 502).json({ ok: false, error: e.message });
   }
 });
 
