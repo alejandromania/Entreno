@@ -48,6 +48,14 @@ async function initDb() {
     )
   `);
   await db.execute(`
+    CREATE TABLE IF NOT EXISTS garmin_token (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      token TEXT,
+      hasta INTEGER NOT NULL DEFAULT 0,
+      bloqueado_hasta INTEGER NOT NULL DEFAULT 0
+    )
+  `);
+  await db.execute(`
     CREATE TABLE IF NOT EXISTS garmin_meta (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       sincronizado_en TEXT NOT NULL
@@ -162,27 +170,54 @@ app.delete("/api/fotos/:id", requireAuth, async (req, res) => {
 const GARMIN_KEY = process.env.GARMIN_PERSONAL_API_KEY || "";
 const GARMIN_BASE = "https://personal.connectapi.garmin.com";
 
-// El token dura 24 h: se reutiliza para no pedir uno nuevo en cada sincronización.
-let tokenCache = { valor: null, hasta: 0 };
-// Si Garmin nos frena (HTTP 429), no se le vuelve a llamar hasta pasado este momento.
-let frenadoHasta = 0;
+// Garmin limita MUY poco las peticiones de token (hay casos de ~5 al día, y los intentos
+// rechazados también cuentan). Por eso el token (válido 24 h) y los bloqueos se guardan en la
+// base de datos: así sobreviven a que Render se apague y se vuelva a encender.
+const MIN_ENTRE_SYNC_MIN = Number(process.env.GARMIN_MIN_INTERVALO_MIN || 60);
 
-function errorGarmin(paso, status) {
-  if (status === 429) {
-    frenadoHasta = Date.now() + 15 * 60 * 1000;
-    return new Error("Garmin dice que hay demasiadas peticiones (HTTP 429). Espera unos 15 minutos y vuelve a probar.");
-  }
-  if (status === 401 || status === 403) return new Error("Garmin rechazó la clave (HTTP " + status + "). Revisa GARMIN_PERSONAL_API_KEY en Render.");
-  return new Error("Garmin falló al " + paso + " (HTTP " + status + ")");
+async function estadoToken() {
+  const r = await db.execute("SELECT token, hasta, bloqueado_hasta FROM garmin_token WHERE id = 1");
+  const x = r.rows[0] || {};
+  return { token: x.token || null, hasta: Number(x.hasta || 0), bloqueado: Number(x.bloqueado_hasta || 0) };
+}
+async function guardarEstadoToken(token, hasta, bloqueado) {
+  await db.execute({
+    sql: `INSERT INTO garmin_token (id, token, hasta, bloqueado_hasta) VALUES (1, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET token = excluded.token, hasta = excluded.hasta,
+            bloqueado_hasta = excluded.bloqueado_hasta`,
+    args: [token, hasta, bloqueado],
+  });
+}
+function textoEspera(ms) {
+  const min = Math.ceil(ms / 60000);
+  return min >= 120 ? "unas " + Math.round(min / 60) + " horas" : min + " min";
+}
+function errorBloqueo(hasta) {
+  const e = new Error("Garmin nos ha frenado por demasiadas peticiones. Se volverá a intentar en " + textoEspera(hasta - Date.now()) + ".");
+  e.status = 429;
+  return e;
 }
 
 async function garminToken() {
-  if (tokenCache.valor && Date.now() < tokenCache.hasta) return tokenCache.valor;
+  const est = await estadoToken();
+  if (est.token && est.hasta > Date.now()) return est.token;
+  if (est.bloqueado > Date.now()) throw errorBloqueo(est.bloqueado);
   const r = await fetch(
     GARMIN_BASE + "/personalapitoken-service/personal-api/personal-api-key/token",
     { method: "POST", headers: { Authorization: "ApiKey " + GARMIN_KEY } }
   );
-  if (!r.ok) throw errorGarmin("pedir el token", r.status);
+  if (r.status === 429) {
+    let seg = 0;
+    try { seg = Number((await r.json()).retryInSeconds) || 0; } catch (_) {}
+    // Si Garmin no dice cuánto (o dice -1), esperamos 24 h para no seguir gastando intentos.
+    const espera = seg > 0 ? seg * 1000 : 24 * 3600 * 1000;
+    const hasta = Date.now() + espera;
+    await guardarEstadoToken(null, 0, hasta);
+    throw errorBloqueo(hasta);
+  }
+  if (r.status === 401 || r.status === 403)
+    throw new Error("Garmin rechazó la clave (HTTP " + r.status + "). Revisa GARMIN_PERSONAL_API_KEY en Render.");
+  if (!r.ok) throw new Error("Garmin falló al pedir el token (HTTP " + r.status + ")");
   const txt = (await r.text()).trim();
   let token;
   try {
@@ -191,7 +226,7 @@ async function garminToken() {
   } catch (_) {
     token = txt.replace(/^"|"$/g, "");
   }
-  tokenCache = { valor: token, hasta: Date.now() + 23 * 60 * 60 * 1000 };
+  await guardarEstadoToken(token, Date.now() + 23 * 3600 * 1000, 0);
   return token;
 }
 
@@ -210,8 +245,8 @@ async function garminPedir(token, inicio, n) {
     { headers: { Authorization: "Bearer " + token } }
   );
   if (!r.ok) {
-    if (r.status === 401) tokenCache = { valor: null, hasta: 0 };
-    throw errorGarmin("pedir las actividades", r.status);
+    if (r.status === 401) await guardarEstadoToken(null, 0, 0); // token caducado: se pedirá otro la próxima vez
+    throw new Error("Garmin falló al pedir las actividades (HTTP " + r.status + ")");
   }
   const j = await r.json();
   return Array.isArray(j) ? j : j.activityList || j.activities || [];
@@ -270,11 +305,13 @@ app.get("/api/garmin", requireAuth, async (req, res) => {
 
 app.post("/api/garmin/sync", requireAuth, async (req, res) => {
   if (!GARMIN_KEY) return res.status(400).json({ error: "falta GARMIN_PERSONAL_API_KEY en el servidor" });
-  if (Date.now() < frenadoHasta) {
-    const min = Math.ceil((frenadoHasta - Date.now()) / 60000);
-    return res.status(429).json({ ok: false, error: "Garmin nos ha frenado por demasiadas peticiones. Prueba de nuevo en " + min + " min." });
-  }
   try {
+    const est = await estadoToken();
+    if (est.bloqueado > Date.now()) throw errorBloqueo(est.bloqueado);
+    // Para no gastar el cupo de Garmin: si se sincronizó hace poco, no se vuelve a llamar.
+    const m = await db.execute("SELECT sincronizado_en FROM garmin_meta WHERE id = 1");
+    if (m.rows.length && Date.now() - new Date(m.rows[0].sincronizado_en).getTime() < MIN_ENTRE_SYNC_MIN * 60000)
+      return res.json({ ok: true, omitida: true, sincronizado_en: m.rows[0].sincronizado_en });
     // La primera vez (tabla vacía) trae el historial; después solo lo reciente.
     const n = await db.execute("SELECT COUNT(*) AS n FROM garmin_actividades");
     const vacia = Number(n.rows[0].n) === 0;
@@ -284,7 +321,7 @@ app.post("/api/garmin/sync", requireAuth, async (req, res) => {
     res.json(Object.assign({ ok: true }, r));
   } catch (e) {
     console.error("[garmin]", e.message);
-    res.status(Date.now() < frenadoHasta ? 429 : 502).json({ ok: false, error: e.message });
+    res.status(e.status === 429 ? 429 : 502).json({ ok: false, error: e.message });
   }
 });
 
