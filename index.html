@@ -593,7 +593,7 @@ async function sincGarmin(){
     const r=await apiFetch("/api/garmin/sync",{method:"POST"});
     const j=await r.json().catch(()=>({}));
     if(!r.ok){ S.garminMsg=(j&&j.error)||("Error "+r.status); return false; }
-    await leerGarmin(); S.garminMsg=j.guardadas+" actividades al día."; return true;
+    await leerGarmin(); S.garminMsg=j.omitida?"Ya estaba al día (se sincroniza como mucho una vez por hora).":(j.guardadas+" actividades al día."); return true;
   }catch(e){ S.garminMsg="No se pudo conectar con el servidor."; return false; }
 }
 function refrescarProgreso(){ if(S.tab==="progreso"&&!S.cardioEd) render(); }
